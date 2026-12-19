@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getReadDb } from '@/lib/mongodb';
-import { mapPlaceKey } from '@/lib/map-place';
-import { getBookThumbnailUrl } from '@/lib/utils';
-import { GEO_BOOK_FORMAT, parseGeographicBookQuery, collectGeographicRelationships, geographicImageMetadata, type RawMapLocation, type GeographicBookQuery, type GeographicImageSource } from '@/lib/geographic-map-books';
+import { getGeographicMapSnapshot, MissingMapSnapshot } from '@/lib/geographic-map-snapshot';
+import { MAP_BOOK_PROJECTION, GEO_BOOK_PROJECTION, mapBookCard, geographicBookCard } from '@/lib/geographic-book-card';
+import { GEO_BOOK_FORMAT, parseGeographicBookQuery, collectGeographicRelationships, type RawMapLocation, type GeographicBookQuery } from '@/lib/geographic-map-books';
 
 // Lazy book list for a single map place. The map page ships only lightweight
 // per-place pin data; the clicked place's book list is fetched here on demand.
@@ -13,8 +13,6 @@ import { GEO_BOOK_FORMAT, parseGeographicBookQuery, collectGeographicRelationshi
 // carrying titles when they pushed it to 14.5 MB of Mongo's 16 MB limit.
 
 export const dynamic = 'force-dynamic';
-
-type RawLoc = RawMapLocation;
 
 /** What the map's side panel renders for one book. */
 export interface MapPlaceBook {
@@ -27,39 +25,6 @@ export interface MapPlaceBook {
   thumb: string | null;
   /** Share of pages with an English translation, 0–1. */
   translated: number;
-}
-
-type PlaceIndex = Map<string, RawLoc[]>;
-let indexPromise: Promise<PlaceIndex> | null = null;
-class MissingMapSnapshot extends Error {}
-
-async function buildIndex(): Promise<PlaceIndex> {
-  const db = await getReadDb();
-  const doc = await db
-    .collection('system_config')
-    .findOne({ _id: 'map_data' as never }, { maxTimeMS: 15000 });
-  if (!Array.isArray(doc?.data?.locations)) throw new MissingMapSnapshot('Map snapshot unavailable');
-  const locations: RawLoc[] = doc.data.locations as RawLoc[];
-  const idx: PlaceIndex = new Map();
-  for (const loc of locations) {
-    if (typeof loc.lat !== 'number' || typeof loc.lng !== 'number') continue;
-    const key = mapPlaceKey(loc.lat, loc.lng);
-    const arr = idx.get(key);
-    if (arr) arr.push(loc);
-    else idx.set(key, [loc]);
-  }
-  return idx;
-}
-
-function getIndex(): Promise<PlaceIndex> {
-  if (!indexPromise) {
-    // Cache the build; on failure clear it so the next request retries.
-    indexPromise = buildIndex().catch((e) => {
-      indexPromise = null;
-      throw e;
-    });
-  }
-  return indexPromise;
 }
 
 const LIST_LIMIT = 200;
@@ -93,9 +58,9 @@ export async function GET(req: NextRequest) {
   const typesParam = sp.get('types');
   const types = typesParam ? new Set(typesParam.split(',').filter(Boolean)) : null;
 
-  let idx: PlaceIndex;
+  let idx: Map<string, RawMapLocation[]>;
   try {
-    idx = await getIndex();
+    idx = (await getGeographicMapSnapshot()).index;
   } catch (error) {
     if (extended) return unavailable();
     if (error instanceof MissingMapSnapshot) return NextResponse.json({ books: [], total: 0 });
@@ -121,38 +86,15 @@ export async function GET(req: NextRequest) {
     const rows = await db.collection('books').find(
       { id: { $in: [...ids] }, visible: true },
       {
-        projection: {
-          _id: 0, id: 1, title: 1, display_title: 1, author: 1, year: 1, slug: 1,
-          pages_count: 1, pages_translated: 1,
-          image_thumb: 1, image_display: 1, thumbnail: 1, thumbnail_blob: 1,
-          ...(query ? { language: 1, 'image_source.provider_name': 1, 'image_source.contributing_library': 1,
-            'image_source.attribution': 1, 'image_source.rights_normalized': 1 } : {}),
-        },
+        projection: query ? GEO_BOOK_PROJECTION : MAP_BOOK_PROJECTION,
         maxTimeMS: 8000,
       },
     ).toArray();
 
-    const books: MapPlaceBook[] = rows.map((b) => {
-      const pages = Number(b.pages_count) || 0;
-      const tr = Number(b.pages_translated) || 0;
-      const thumb = getBookThumbnailUrl(b as Parameters<typeof getBookThumbnailUrl>[0], 'thumb');
-      return {
-        id: b.id as string,
-        title: (b.title as string) || 'Untitled',
-        display_title: (b.display_title as string) || undefined,
-        author: (b.author as string) || 'Unknown',
-        year: typeof b.year === 'number' ? b.year : null,
-        slug: (b.slug as string) || '',
-        thumb,
-        translated: pages > 0 ? Math.min(1, tr / pages) : 0,
-        ...(query ? {
-          book_url: 'https://sourcelibrary.org/book/' + encodeURIComponent((b.slug as string) || (b.id as string)),
-          language: typeof b.language === 'string' ? b.language : null,
-          relationships: relationships?.get(b.id as string) || [],
-          ...geographicImageMetadata(thumb, b.image_source as GeographicImageSource | undefined),
-        } : {}),
-      };
-    });
+    const books: MapPlaceBook[] = rows.map(b => query ? {
+      ...geographicBookCard(b),
+      relationships: relationships?.get(b.id as string) || [],
+    } : mapBookCard(b));
 
     // Readable first: a reader who opens a city wants something they can read.
     // Within each group, oldest first; undated last.

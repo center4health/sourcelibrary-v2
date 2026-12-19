@@ -77,6 +77,7 @@ describe('map city geo-v1 HTTP contract', () => {
     expect((await get('place=41.9,12.5&format=geo-v1')).status).toBe(503);
     expect(await (await get('place=41.9,12.5')).json()).toEqual({ books: [], total: 0 });
     fixture.snapshot = { data: { locations: [location] } };
+    vi.resetModules(); // new warm process; the failed process backs off for 30 seconds
     expect((await get('place=41.9,12.5&format=geo-v1')).status).toBe(200);
   });
 });
