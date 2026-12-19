@@ -3,7 +3,8 @@ import { isFencedMasterUrl } from '@/lib/master-fence';
 
 export const GEO_BOOK_FORMAT = 'geo-v1';
 export const GEO_BOOK_LIMIT = 200;
-const TYPES = ['publication', 'author_birth', 'author_death', 'origin'] as const;
+export const GEOGRAPHIC_RELATIONSHIP_TYPES = ['publication', 'author_birth', 'author_death', 'origin'] as const;
+const TYPES = GEOGRAPHIC_RELATIONSHIP_TYPES;
 export type GeographicRelationshipType = typeof TYPES[number];
 export interface RawMapLocation {
   city: string;
@@ -28,7 +29,7 @@ export interface GeographicBookQuery {
   offset: number;
 }
 
-function integer(value: string | null, fallback: number, min: number, max: number): number {
+export function geographicInteger(value: string | null, fallback: number, min: number, max: number): number {
   if (value === null) return fallback;
   if (!/^-?\d+$/.test(value)) throw new Error('Invalid integer parameter');
   const n = Number(value);
@@ -41,31 +42,40 @@ export function parseGeographicBookQuery(params: URLSearchParams): GeographicBoo
   const place = params.get('place') || '';
   if (!/^-?\d{1,3}\.\d,-?\d{1,3}\.\d$/.test(place)) throw new Error('Expected a map place grid key (lat,lng)');
   const [lat, lng] = place.split(',').map(Number);
-  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) throw new Error('Place coordinates out of range');
-  const from = integer(params.get('from'), -9999, -9999, 9999);
-  const to = integer(params.get('to'), 9999, -9999, 9999);
+  if (place.split(',').some(part => /^-?0\d/.test(part)) || Math.abs(lat) > 90 || Math.abs(lng) > 180) throw new Error('Place coordinates out of range');
+  const filters = parseGeographicFilters(params);
+  return { place, ...filters, ...parseGeographicPagination(params) };
+}
+
+export function parseGeographicFilters(params: URLSearchParams) {
+  const from = geographicInteger(params.get('from'), -9999, -9999, 9999);
+  const to = geographicInteger(params.get('to'), 9999, -9999, 9999);
   if (from > to) throw new Error('Invalid year range');
   const typesParam = params.get('types');
   const types = typesParam === null ? null : new Set(typesParam.split(','));
   if (types && [...types].some(t => !TYPES.includes(t as GeographicRelationshipType))) {
     throw new Error('Unknown geographic relationship');
   }
-  return { place, from, to, types, limit: integer(params.get('limit'), 30, 1, GEO_BOOK_LIMIT),
-    offset: integer(params.get('offset'), 0, 0, 100000) };
+  return { from, to, types };
+}
+
+export function parseGeographicPagination(params: URLSearchParams) {
+  return { limit: geographicInteger(params.get('limit'), 30, 1, GEO_BOOK_LIMIT),
+    offset: geographicInteger(params.get('offset'), 0, 0, 100000) };
 }
 
 /** Keep the original relationship, coordinates and label; never infer origin from a mention. */
-export function collectGeographicRelationships(locations: RawMapLocation[], query: GeographicBookQuery): Map<string, GeographicRelationship[]> {
+export function collectGeographicRelationships(locations: RawMapLocation[], query: Pick<GeographicBookQuery, 'types' | 'from' | 'to'>): Map<string, GeographicRelationship[]> {
   const entries = new Map<string, Map<string, GeographicRelationship>>();
   for (const loc of locations) {
-    if (!TYPES.includes(loc.type as GeographicRelationshipType) || (query.types && !query.types.has(loc.type))) continue;
+    if (!loc || !TYPES.includes(loc.type as GeographicRelationshipType) || (query.types && !query.types.has(loc.type))) continue;
     if (!Number.isFinite(loc.lat) || !Number.isFinite(loc.lng) || Math.abs(loc.lat) > 90 || Math.abs(loc.lng) > 180) continue;
     if (typeof loc.city !== 'string' || !loc.city.trim()) continue;
     const relationship: GeographicRelationship = { type: loc.type as GeographicRelationshipType, city: loc.city,
       country: typeof loc.country === 'string' ? loc.country : null, coordinates: [loc.lng, loc.lat] };
     const key = JSON.stringify(relationship);
-    for (const b of loc.books || []) {
-      if (typeof b.id !== 'string' || !b.id) continue;
+    for (const b of Array.isArray(loc.books) ? loc.books : []) {
+      if (!b || typeof b.id !== 'string' || !b.id) continue;
       if (b.year != null && (!Number.isFinite(b.year) || b.year < query.from || b.year > query.to)) continue;
       let relationships = entries.get(b.id);
       if (!relationships) { relationships = new Map(); entries.set(b.id, relationships); }

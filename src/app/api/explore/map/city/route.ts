@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getReadDb } from '@/lib/mongodb';
-import { mapPlaceKey } from '@/lib/map-place';
+import { getGeographicMapSnapshot, MissingMapSnapshot } from '@/lib/geographic-map-snapshot';
 import { getBookThumbnailUrl } from '@/lib/utils';
 import { GEO_BOOK_FORMAT, parseGeographicBookQuery, collectGeographicRelationships, geographicImageMetadata, type RawMapLocation, type GeographicBookQuery, type GeographicImageSource } from '@/lib/geographic-map-books';
 
@@ -14,8 +14,6 @@ import { GEO_BOOK_FORMAT, parseGeographicBookQuery, collectGeographicRelationshi
 
 export const dynamic = 'force-dynamic';
 
-type RawLoc = RawMapLocation;
-
 /** What the map's side panel renders for one book. */
 export interface MapPlaceBook {
   id: string;
@@ -27,39 +25,6 @@ export interface MapPlaceBook {
   thumb: string | null;
   /** Share of pages with an English translation, 0–1. */
   translated: number;
-}
-
-type PlaceIndex = Map<string, RawLoc[]>;
-let indexPromise: Promise<PlaceIndex> | null = null;
-class MissingMapSnapshot extends Error {}
-
-async function buildIndex(): Promise<PlaceIndex> {
-  const db = await getReadDb();
-  const doc = await db
-    .collection('system_config')
-    .findOne({ _id: 'map_data' as never }, { maxTimeMS: 15000 });
-  if (!Array.isArray(doc?.data?.locations)) throw new MissingMapSnapshot('Map snapshot unavailable');
-  const locations: RawLoc[] = doc.data.locations as RawLoc[];
-  const idx: PlaceIndex = new Map();
-  for (const loc of locations) {
-    if (typeof loc.lat !== 'number' || typeof loc.lng !== 'number') continue;
-    const key = mapPlaceKey(loc.lat, loc.lng);
-    const arr = idx.get(key);
-    if (arr) arr.push(loc);
-    else idx.set(key, [loc]);
-  }
-  return idx;
-}
-
-function getIndex(): Promise<PlaceIndex> {
-  if (!indexPromise) {
-    // Cache the build; on failure clear it so the next request retries.
-    indexPromise = buildIndex().catch((e) => {
-      indexPromise = null;
-      throw e;
-    });
-  }
-  return indexPromise;
 }
 
 const LIST_LIMIT = 200;
@@ -93,9 +58,9 @@ export async function GET(req: NextRequest) {
   const typesParam = sp.get('types');
   const types = typesParam ? new Set(typesParam.split(',').filter(Boolean)) : null;
 
-  let idx: PlaceIndex;
+  let idx: Map<string, RawMapLocation[]>;
   try {
-    idx = await getIndex();
+    idx = (await getGeographicMapSnapshot()).index;
   } catch (error) {
     if (extended) return unavailable();
     if (error instanceof MissingMapSnapshot) return NextResponse.json({ books: [], total: 0 });
