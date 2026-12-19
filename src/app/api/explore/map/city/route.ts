@@ -31,13 +31,14 @@ export interface MapPlaceBook {
 
 type PlaceIndex = Map<string, RawLoc[]>;
 let indexPromise: Promise<PlaceIndex> | null = null;
+class MissingMapSnapshot extends Error {}
 
 async function buildIndex(): Promise<PlaceIndex> {
   const db = await getReadDb();
   const doc = await db
     .collection('system_config')
     .findOne({ _id: 'map_data' as never }, { maxTimeMS: 15000 });
-  if (!Array.isArray(doc?.data?.locations)) throw new Error('Map snapshot unavailable');
+  if (!Array.isArray(doc?.data?.locations)) throw new MissingMapSnapshot('Map snapshot unavailable');
   const locations: RawLoc[] = doc.data.locations as RawLoc[];
   const idx: PlaceIndex = new Map();
   for (const loc of locations) {
@@ -95,70 +96,72 @@ export async function GET(req: NextRequest) {
   let idx: PlaceIndex;
   try {
     idx = await getIndex();
-  } catch {
-    return extended ? unavailable() : NextResponse.json({ books: [] }, { status: 200 });
+  } catch (error) {
+    if (extended) return unavailable();
+    if (error instanceof MissingMapSnapshot) return NextResponse.json({ books: [], total: 0 });
+    return NextResponse.json({ books: [] }, { status: 200 });
   }
 
   // Which books, by the same rules as the pin count: undated books always show,
   // dated ones are gated by the active year range.
-  const relationships = query ? collectGeographicRelationships(idx.get(place) || [], query) : null;
-  const ids = new Set<string>(relationships?.keys());
-  if (!query) for (const g of idx.get(place) || []) {
-    if (types && !types.has(g.type)) continue;
-    for (const b of g.books || []) {
-      if (!b.id) continue;
-      if (b.year != null && (b.year < from || b.year > to)) continue;
-      ids.add(b.id);
-    }
-  }
-  if (ids.size === 0) return query ? respond([]) : NextResponse.json({ books: [], total: 0 });
-
   try {
-  const db = await getReadDb();
-  const rows = await db.collection('books').find(
-    { id: { $in: [...ids] }, visible: true },
-    {
-      projection: {
-        _id: 0, id: 1, title: 1, display_title: 1, author: 1, year: 1, slug: 1,
-        pages_count: 1, pages_translated: 1,
-        image_thumb: 1, image_display: 1, thumbnail: 1, thumbnail_blob: 1,
-        ...(query ? { language: 1, 'image_source.provider_name': 1, 'image_source.contributing_library': 1,
-          'image_source.attribution': 1, 'image_source.rights_normalized': 1 } : {}),
+    const relationships = query ? collectGeographicRelationships(idx.get(place) || [], query) : null;
+    const ids = new Set<string>(relationships?.keys());
+    if (!query) for (const g of idx.get(place) || []) {
+      if (types && !types.has(g.type)) continue;
+      for (const b of g.books || []) {
+        if (!b.id) continue;
+        if (b.year != null && (b.year < from || b.year > to)) continue;
+        ids.add(b.id);
+      }
+    }
+    if (ids.size === 0) return query ? respond([]) : NextResponse.json({ books: [], total: 0 });
+
+    const db = await getReadDb();
+    const rows = await db.collection('books').find(
+      { id: { $in: [...ids] }, visible: true },
+      {
+        projection: {
+          _id: 0, id: 1, title: 1, display_title: 1, author: 1, year: 1, slug: 1,
+          pages_count: 1, pages_translated: 1,
+          image_thumb: 1, image_display: 1, thumbnail: 1, thumbnail_blob: 1,
+          ...(query ? { language: 1, 'image_source.provider_name': 1, 'image_source.contributing_library': 1,
+            'image_source.attribution': 1, 'image_source.rights_normalized': 1 } : {}),
+        },
+        maxTimeMS: 8000,
       },
-      maxTimeMS: 8000,
-    },
-  ).toArray();
+    ).toArray();
 
-  const books: MapPlaceBook[] = rows.map((b) => {
-    const pages = Number(b.pages_count) || 0;
-    const tr = Number(b.pages_translated) || 0;
-    const thumb = getBookThumbnailUrl(b as Parameters<typeof getBookThumbnailUrl>[0], 'thumb');
-    return {
-      id: b.id as string,
-      title: (b.title as string) || 'Untitled',
-      display_title: (b.display_title as string) || undefined,
-      author: (b.author as string) || 'Unknown',
-      year: typeof b.year === 'number' ? b.year : null,
-      slug: (b.slug as string) || '',
-      thumb,
-      translated: pages > 0 ? Math.min(1, tr / pages) : 0,
-      ...(query ? {
-        book_url: 'https://sourcelibrary.org/book/' + encodeURIComponent((b.slug as string) || (b.id as string)),
-        language: typeof b.language === 'string' ? b.language : null,
-        relationships: relationships?.get(b.id as string) || [],
-        ...geographicImageMetadata(thumb, b.image_source as GeographicImageSource | undefined),
-      } : {}),
-    };
-  });
+    const books: MapPlaceBook[] = rows.map((b) => {
+      const pages = Number(b.pages_count) || 0;
+      const tr = Number(b.pages_translated) || 0;
+      const thumb = getBookThumbnailUrl(b as Parameters<typeof getBookThumbnailUrl>[0], 'thumb');
+      return {
+        id: b.id as string,
+        title: (b.title as string) || 'Untitled',
+        display_title: (b.display_title as string) || undefined,
+        author: (b.author as string) || 'Unknown',
+        year: typeof b.year === 'number' ? b.year : null,
+        slug: (b.slug as string) || '',
+        thumb,
+        translated: pages > 0 ? Math.min(1, tr / pages) : 0,
+        ...(query ? {
+          book_url: 'https://sourcelibrary.org/book/' + encodeURIComponent((b.slug as string) || (b.id as string)),
+          language: typeof b.language === 'string' ? b.language : null,
+          relationships: relationships?.get(b.id as string) || [],
+          ...geographicImageMetadata(thumb, b.image_source as GeographicImageSource | undefined),
+        } : {}),
+      };
+    });
 
-  // Readable first: a reader who opens a city wants something they can read.
-  // Within each group, oldest first; undated last.
-  const readable = (b: MapPlaceBook) => (b.translated >= 0.5 ? 0 : 1);
-  books.sort((a, b) =>
-    readable(a) - readable(b) || (a.year ?? 99999) - (b.year ?? 99999) || (query ? a.id.localeCompare(b.id) : 0),
-  );
+    // Readable first: a reader who opens a city wants something they can read.
+    // Within each group, oldest first; undated last.
+    const readable = (b: MapPlaceBook) => (b.translated >= 0.5 ? 0 : 1);
+    books.sort((a, b) =>
+      readable(a) - readable(b) || (a.year ?? 99999) - (b.year ?? 99999) || (query ? a.id.localeCompare(b.id) : 0),
+    );
 
-  return respond(books);
+    return respond(books);
   } catch (error) {
     if (extended) return unavailable();
     throw error;

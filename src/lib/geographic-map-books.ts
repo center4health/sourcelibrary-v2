@@ -88,12 +88,13 @@ export interface GeographicImageSource {
  */
 export function geographicImageMetadata(thumb: string | null, source?: GeographicImageSource | null) {
   const statement = source?.rights_normalized;
-  const status = statement?.status || 'unknown';
-  const rightsClass = statement?.class || 'unknown';
+  const status = typeof statement?.status === 'string' && statement.status ? statement.status : 'unknown';
+  const rightsClass = typeof statement?.class === 'string' && statement.class ? statement.class : 'unknown';
   const stated = status === 'stated' || status === 'stated-from-import';
-  const uri = libraryRightsUri(source) ?? null;
-  const credit = statement?.attribution_required?.trim() || source?.attribution?.trim() || null;
-  const holdingLibrary = source?.contributing_library || source?.provider_name || null;
+  const uri = typeof statement?.statement_uri === 'string' || statement?.statement_uri == null ? libraryRightsUri(source) ?? null : null;
+  const clean = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+  const credit = clean(statement?.attribution_required) || clean(source?.attribution) || null;
+  const holdingLibrary = clean(source?.contributing_library) || clean(source?.provider_name) || null;
   let permitted = false;
   if (stated && uri) {
     try {

@@ -16,4 +16,4 @@ The route reuses the existing warm map snapshot index and existing per-place bat
 
 Follow-up proposal: a discoverable, bounded viewport/place index endpoint with snapshot version/coverage, then a stable QID-based mention API (with page/section precision) distinct from publication/origin geography. Do not conflate those two data sets.
 
-Validation: `npm run test:unit -- tests/unit/geographic-map-books.test.ts`. A maintainer should run the full suite and preview integration checks before merging.
+Validation: `npm run test:unit -- tests/unit/geographic-map-books.test.ts tests/unit/geographic-map-city-route.test.ts`. A maintainer should run the full suite and preview integration checks before merging.
