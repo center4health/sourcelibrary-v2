@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getReadDb } from '@/lib/mongodb';
 import { mapPlaceKey } from '@/lib/map-place';
 import { getBookThumbnailUrl } from '@/lib/utils';
+import { GEO_BOOK_FORMAT, parseGeographicBookQuery, collectGeographicRelationships, geographicImageMetadata, type RawMapLocation, type GeographicBookQuery, type GeographicImageSource } from '@/lib/geographic-map-books';
 
 // Lazy book list for a single map place. The map page ships only lightweight
 // per-place pin data; the clicked place's book list is fetched here on demand.
@@ -13,14 +14,7 @@ import { getBookThumbnailUrl } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 
-interface RawLoc {
-  city: string;
-  country: string | null;
-  lat: number;
-  lng: number;
-  type: string;
-  books: Array<{ id: string; year: number | null }>;
-}
+type RawLoc = RawMapLocation;
 
 /** What the map's side panel renders for one book. */
 export interface MapPlaceBook {
@@ -43,7 +37,8 @@ async function buildIndex(): Promise<PlaceIndex> {
   const doc = await db
     .collection('system_config')
     .findOne({ _id: 'map_data' as never }, { maxTimeMS: 15000 });
-  const locations: RawLoc[] = (doc?.data?.locations as RawLoc[]) || [];
+  if (!Array.isArray(doc?.data?.locations)) throw new Error('Map snapshot unavailable');
+  const locations: RawLoc[] = doc.data.locations as RawLoc[];
   const idx: PlaceIndex = new Map();
   for (const loc of locations) {
     if (typeof loc.lat !== 'number' || typeof loc.lng !== 'number') continue;
@@ -70,8 +65,27 @@ const LIST_LIMIT = 200;
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
+  const extended = sp.get('format') === GEO_BOOK_FORMAT;
+  let query: GeographicBookQuery | null = null;
+  if (extended) {
+    try { query = parseGeographicBookQuery(sp); }
+    catch (error) {
+      return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid query' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+  }
   const place = sp.get('place');
   if (!place) return NextResponse.json({ books: [] });
+  const respond = (books: MapPlaceBook[]) => {
+    const offset = query?.offset ?? 0;
+    const limit = query?.limit ?? LIST_LIMIT;
+    const page = books.slice(offset, offset + limit);
+    return NextResponse.json(query
+      ? { schema: 'source-library-geographic-books/v1', coverage: 'bibliographic-map-snapshot',
+          place, books: page, total: books.length, offset, limit, next_offset: offset + limit < books.length ? offset + limit : null }
+      : { books: page, total: books.length },
+      { headers: { 'Cache-Control': 'public, max-age=300, s-maxage=300' } });
+  };
+  const unavailable = () => NextResponse.json({ error: 'Map catalogue temporarily unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
 
   const from = Number(sp.get('from')) || 0;
   const to = Number(sp.get('to')) || 9999;
@@ -82,13 +96,14 @@ export async function GET(req: NextRequest) {
   try {
     idx = await getIndex();
   } catch {
-    return NextResponse.json({ books: [] }, { status: 200 });
+    return extended ? unavailable() : NextResponse.json({ books: [] }, { status: 200 });
   }
 
   // Which books, by the same rules as the pin count: undated books always show,
   // dated ones are gated by the active year range.
-  const ids = new Set<string>();
-  for (const g of idx.get(place) || []) {
+  const relationships = query ? collectGeographicRelationships(idx.get(place) || [], query) : null;
+  const ids = new Set<string>(relationships?.keys());
+  if (!query) for (const g of idx.get(place) || []) {
     if (types && !types.has(g.type)) continue;
     for (const b of g.books || []) {
       if (!b.id) continue;
@@ -96,8 +111,9 @@ export async function GET(req: NextRequest) {
       ids.add(b.id);
     }
   }
-  if (ids.size === 0) return NextResponse.json({ books: [], total: 0 });
+  if (ids.size === 0) return query ? respond([]) : NextResponse.json({ books: [], total: 0 });
 
+  try {
   const db = await getReadDb();
   const rows = await db.collection('books').find(
     { id: { $in: [...ids] }, visible: true },
@@ -106,6 +122,8 @@ export async function GET(req: NextRequest) {
         _id: 0, id: 1, title: 1, display_title: 1, author: 1, year: 1, slug: 1,
         pages_count: 1, pages_translated: 1,
         image_thumb: 1, image_display: 1, thumbnail: 1, thumbnail_blob: 1,
+        ...(query ? { language: 1, 'image_source.provider_name': 1, 'image_source.contributing_library': 1,
+          'image_source.attribution': 1, 'image_source.rights_normalized': 1 } : {}),
       },
       maxTimeMS: 8000,
     },
@@ -114,6 +132,7 @@ export async function GET(req: NextRequest) {
   const books: MapPlaceBook[] = rows.map((b) => {
     const pages = Number(b.pages_count) || 0;
     const tr = Number(b.pages_translated) || 0;
+    const thumb = getBookThumbnailUrl(b as Parameters<typeof getBookThumbnailUrl>[0], 'thumb');
     return {
       id: b.id as string,
       title: (b.title as string) || 'Untitled',
@@ -121,8 +140,14 @@ export async function GET(req: NextRequest) {
       author: (b.author as string) || 'Unknown',
       year: typeof b.year === 'number' ? b.year : null,
       slug: (b.slug as string) || '',
-      thumb: getBookThumbnailUrl(b as Parameters<typeof getBookThumbnailUrl>[0], 'thumb'),
+      thumb,
       translated: pages > 0 ? Math.min(1, tr / pages) : 0,
+      ...(query ? {
+        book_url: 'https://sourcelibrary.org/book/' + encodeURIComponent((b.slug as string) || (b.id as string)),
+        language: typeof b.language === 'string' ? b.language : null,
+        relationships: relationships?.get(b.id as string) || [],
+        ...geographicImageMetadata(thumb, b.image_source as GeographicImageSource | undefined),
+      } : {}),
     };
   });
 
@@ -130,11 +155,12 @@ export async function GET(req: NextRequest) {
   // Within each group, oldest first; undated last.
   const readable = (b: MapPlaceBook) => (b.translated >= 0.5 ? 0 : 1);
   books.sort((a, b) =>
-    readable(a) - readable(b) || (a.year ?? 99999) - (b.year ?? 99999),
+    readable(a) - readable(b) || (a.year ?? 99999) - (b.year ?? 99999) || (query ? a.id.localeCompare(b.id) : 0),
   );
 
-  return NextResponse.json(
-    { books: books.slice(0, LIST_LIMIT), total: books.length },
-    { headers: { 'Cache-Control': 'public, max-age=300, s-maxage=300' } },
-  );
+  return respond(books);
+  } catch (error) {
+    if (extended) return unavailable();
+    throw error;
+  }
 }
