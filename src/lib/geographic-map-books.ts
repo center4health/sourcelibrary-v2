@@ -127,7 +127,8 @@ export function geographicImageMetadata(thumb: string | null, source?: Geographi
   if (permitted && thumb && !isFencedMasterUrl(thumb)) {
     try {
       const u = new URL(thumb);
-      if (u.origin === 'https://images.sourcelibrary.org' && !u.username && !u.password && !u.search && !u.hash) safeThumb = u.href;
+      if (u.origin === 'https://images.sourcelibrary.org' && !u.username && !u.password && !u.search && !u.hash &&
+          !/%2f|%5c|%2e/i.test(u.pathname) && /(?:^\/book-thumbnails\/[^/]+|-thumb)\.(?:jpe?g|png|webp|avif)$/i.test(u.pathname)) safeThumb = u.href;
     } catch { /* Non-public/relative cover: no external URL. */ }
   }
   return { thumb: safeThumb, image_rights: { class: rightsClass, status, statement_uri: uri,
