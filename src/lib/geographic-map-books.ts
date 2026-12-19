@@ -91,7 +91,10 @@ export function geographicImageMetadata(thumb: string | null, source?: Geographi
   const status = typeof statement?.status === 'string' && statement.status ? statement.status : 'unknown';
   const rightsClass = typeof statement?.class === 'string' && statement.class ? statement.class : 'unknown';
   const stated = status === 'stated' || status === 'stated-from-import';
-  const uri = typeof statement?.statement_uri === 'string' || statement?.statement_uri == null ? libraryRightsUri(source) ?? null : null;
+  const resolvedUri = typeof statement?.statement_uri === 'string' || statement?.statement_uri == null ? libraryRightsUri(source) ?? null : null;
+  // A nonstandard supplied statement must not be replaced with a public-domain
+  // URI in the machine-readable response, even if no thumbnail is returned.
+  const uri = statement?.statement_uri && statement.statement_uri !== resolvedUri ? null : resolvedUri;
   const clean = (value: unknown) => typeof value === 'string' ? value.trim() : '';
   const credit = clean(statement?.attribution_required) || clean(source?.attribution) || null;
   const holdingLibrary = clean(source?.contributing_library) || clean(source?.provider_name) || null;
@@ -99,13 +102,13 @@ export function geographicImageMetadata(thumb: string | null, source?: Geographi
   if (stated && uri) {
     try {
       const u = new URL(uri);
-      if (u.hostname === 'creativecommons.org' && (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password && !u.port) {
+      if (u.hostname === 'creativecommons.org' && (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password && !u.port && !u.search && !u.hash) {
         // Do not substitute a class-only public-domain default for a conflicting supplied statement.
         const supplied = statement?.statement_uri;
         const consistent = !supplied || supplied === uri;
         const pd = rightsClass === 'public-domain' && /^\/publicdomain\/(mark|zero)\/1\.0\/?$/.test(u.pathname);
         const cc = (rightsClass === 'cc-by' || rightsClass === 'cc-by-sa') && !!credit &&
-          new RegExp('^/licenses/' + rightsClass.slice(3) + '/[1-4]\\.[05]/?$').test(u.pathname);
+          new RegExp('^/licenses/' + rightsClass.slice(3) + '/(1\\.0|2\\.0|2\\.5|3\\.0|4\\.0)/?$').test(u.pathname);
         permitted = consistent && (pd || cc);
       }
     } catch { /* Unknown rights: no externally reusable thumbnail. */ }

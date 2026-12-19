@@ -47,6 +47,8 @@ describe('external thumbnail rights', () => {
     for (const rights of [undefined, source('public-domain', 'assumed-by-importer'), source('cc-by-nc'), source('in-copyright'), source('public-domain','stated','https://example.org/terms')]) {
       expect(geographicImageMetadata(thumb, rights).thumb).toBeNull();
     }
+    expect(geographicImageMetadata(thumb, source('public-domain','stated','https://example.org/terms')).image_rights.statement_uri).toBeNull();
+    expect(geographicImageMetadata(thumb, source('cc-by','stated','https://creativecommons.org/licenses/by/4.5/','Library')).thumb).toBeNull();
     for (const url of ['https://images.sourcelibrary.org.evil.test/cover.jpg','https://other.example/cover.jpg','http://images.sourcelibrary.org/a.jpg','https://images.sourcelibrary.org/archived/full.jpg','https://images.sourcelibrary.org/a.jpg?secret=1','/api/image?url=foo']) {
       expect(geographicImageMetadata(url, pd).thumb).toBeNull();
     }
